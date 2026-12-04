@@ -1,5 +1,8 @@
 'use strict';
 import { saveEmail } from './firebase.js';
+import { initMetaPixel, trackWaitlistLead, trackFocusGameCompleted } from './metaPixel.js';
+
+initMetaPixel();
 
 // ── Mode tabs ──────────────────────────────────────────────────────────────────
 const modes = {
@@ -67,20 +70,43 @@ document.querySelectorAll('[data-placeholder]').forEach(a => a.addEventListener(
   alert(`${a.dataset.placeholder} must be published before launch.`);
 }));
 const signup = document.getElementById('signup-form');
-signup.addEventListener('submit', async e => {
-  e.preventDefault();
-  const input  = document.getElementById('email');
-  const status = document.getElementById('signup-message');
-  if (!input.validity.valid) { status.textContent = 'Enter a valid email address.'; input.focus(); return; }
-  status.textContent = 'Saving…';
-  const ok = await saveEmail(input.value, 'early_access');
-  if (ok) {
-    status.textContent = "You're on the list. We'll be in touch before Batch 001 drops.";
-    input.value = '';
-  } else {
-    status.textContent = 'Something went wrong — please try again.';
-  }
-});
+if (signup) {
+  let isWaitlistSubmitting = false;
+  signup.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (isWaitlistSubmitting) return;
+
+    const input = document.getElementById('email');
+    const status = document.getElementById('signup-message');
+    const submitBtn = signup.querySelector('button[type="submit"]');
+    const emailValue = input.value.trim();
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+    if (!emailValue || !input.validity.valid || !emailPattern.test(emailValue)) {
+      status.textContent = 'Enter a valid email address.';
+      input.focus();
+      return;
+    }
+
+    isWaitlistSubmitting = true;
+    if (submitBtn) submitBtn.disabled = true;
+    status.textContent = 'Saving…';
+
+    try {
+      const ok = await saveEmail(emailValue, 'early_access');
+      if (ok) {
+        status.textContent = "You're on the list. We'll be in touch before Batch 001 drops.";
+        input.value = '';
+        trackWaitlistLead();
+      } else {
+        status.textContent = 'Something went wrong — please try again.';
+      }
+    } finally {
+      isWaitlistSubmitting = false;
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
 
 // ── Precision Physics Game ─────────────────────────────────────────────────────
 (function initPrecisionGame() {
@@ -107,6 +133,8 @@ signup.addEventListener('submit', async e => {
   let difficultyLevel = 0;
   let round = 1;
   let raf = 0;
+  let completionTracked = false;
+  let resultModalTimer = 0;
 
   // DOM refs
   const indicators = document.querySelectorAll('.precision-indicator');
@@ -421,7 +449,12 @@ signup.addEventListener('submit', async e => {
     if (results.every(r => r !== null)) {
       game.phase = 'complete';
       updateInstruction();
-      setTimeout(showResultModal, 500);
+      if (!completionTracked) {
+        completionTracked = true;
+        trackFocusGameCompleted(countHits());
+      }
+      clearTimeout(resultModalTimer);
+      resultModalTimer = setTimeout(showResultModal, 500);
       return;
     }
     game.phase = 'ready';
@@ -563,10 +596,12 @@ signup.addEventListener('submit', async e => {
 
   // ── Retry ─────────────────────────────────────────────────────────────────
   function doRetry() {
+    clearTimeout(resultModalTimer);
     hideResultModal();
     const hits = countHits();
     if (hits < 3) difficultyLevel = Math.min(3, difficultyLevel + 1);
     results = [null, null, null, null, null];
+    completionTracked = false;
     updateUI();
     game.phase = 'ready';
     game.particles = [];
