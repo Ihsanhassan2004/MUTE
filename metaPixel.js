@@ -1,19 +1,37 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// MUTE — Meta Pixel Analytics Helper (PII-free)
+// MUTE — Meta Pixel Analytics Helper (PII-free, Consent & Deduplication Safe)
 // Pixel ID: 996999413034567
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const META_PIXEL_ID = '996999413034567';
+const CONSENT_STORAGE_KEY = 'mute_tracking_consent';
+
+function evaluateDefaultConsent() {
+  if (typeof window === 'undefined') return false;
+  try {
+    const stored = window.localStorage?.getItem(CONSENT_STORAGE_KEY);
+    if (stored === 'denied') return false;
+    if (window.__MUTE_REQUIRE_CONSENT__ === true) {
+      return stored === 'granted';
+    }
+    return true;
+  } catch {
+    return window.__MUTE_REQUIRE_CONSENT__ !== true;
+  }
+}
 
 function getPageState() {
   if (typeof window === 'undefined') {
-    return { initialized: false, lastTrackedRoute: null };
+    return { initialized: false, consentGranted: false, lastTrackedRoute: null };
   }
   if (!window.__muteMetaPixelState) {
     window.__muteMetaPixelState = {
       initialized: false,
+      consentGranted: evaluateDefaultConsent(),
       lastTrackedRoute: null,
     };
+  } else if (typeof window.__muteMetaPixelState.consentGranted !== 'boolean') {
+    window.__muteMetaPixelState.consentGranted = evaluateDefaultConsent();
   }
   return window.__muteMetaPixelState;
 }
@@ -23,8 +41,13 @@ function getCurrentRouteKey() {
   return `${window.location.pathname}${window.location.search}`;
 }
 
+export function hasTrackingConsent() {
+  return Boolean(getPageState().consentGranted);
+}
+
 /**
- * Ensures Meta Pixel is initialized at most once and PageView is not duplicated.
+ * Ensures Meta Pixel is loaded and initialized at most once,
+ * preventing duplicate pushState/anchor PageView firing.
  */
 export function initMetaPixel() {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -45,6 +68,7 @@ export function initMetaPixel() {
       n.push = n;
       n.loaded = true;
       n.version = '2.0';
+      n.disablePushState = true;
       n.queue = [];
       t = b.createElement(e);
       t.async = true;
@@ -56,25 +80,59 @@ export function initMetaPixel() {
         b.head.appendChild(t);
       }
     })(window, document, 'script', 'https://connect.facebook.net/en_US/fbevents.js');
+  } else {
+    window.fbq.disablePushState = true;
   }
 
   if (!state.initialized && typeof window.fbq === 'function') {
     state.initialized = true;
-    state.lastTrackedRoute = getCurrentRouteKey();
     try {
+      if (!state.consentGranted) {
+        window.fbq('consent', 'revoke');
+      }
       window.fbq('init', META_PIXEL_ID);
-      window.fbq('track', 'PageView');
+      if (state.consentGranted) {
+        state.lastTrackedRoute = getCurrentRouteKey();
+        window.fbq('track', 'PageView');
+      }
     } catch {
       // Never block app behavior if tracking is blocked
     }
-  } else if (state.initialized && state.lastTrackedRoute === null) {
-    state.lastTrackedRoute = getCurrentRouteKey();
   }
 }
 
 /**
- * Tracks a PageView only when the active route (pathname + search) changes,
- * preventing duplicate PageView events on anchor hashes or repeated calls.
+ * Updates Meta consent state cleanly and fires PageView once consent is granted.
+ * @param {boolean} granted
+ */
+export function setTrackingConsent(granted) {
+  if (typeof window === 'undefined') return;
+  const isGranted = Boolean(granted);
+  const state = getPageState();
+  state.consentGranted = isGranted;
+
+  try {
+    window.localStorage?.setItem(CONSENT_STORAGE_KEY, isGranted ? 'granted' : 'denied');
+  } catch {
+    // Ignore storage restriction errors
+  }
+
+  initMetaPixel();
+  if (typeof window.fbq !== 'function') return;
+
+  try {
+    window.fbq('consent', isGranted ? 'grant' : 'revoke');
+    if (isGranted) {
+      trackPageView();
+    }
+  } catch {
+    // Ignore tracking errors
+  }
+}
+
+/**
+ * Tracks a PageView only when consented and when the active route (pathname + search) changes,
+ * preventing duplicate PageView events on #section anchor hashes or repeated calls.
  * @param {string} [routeKey]
  * @returns {boolean}
  */
@@ -83,7 +141,7 @@ export function trackPageView(routeKey = getCurrentRouteKey()) {
   initMetaPixel();
 
   const state = getPageState();
-  if (state.lastTrackedRoute === routeKey) {
+  if (!state.consentGranted || state.lastTrackedRoute === routeKey) {
     return false;
   }
 
@@ -104,6 +162,7 @@ export function trackPageView(routeKey = getCurrentRouteKey()) {
  * Never passes PII (email, phone, name, etc.).
  */
 export function trackWaitlistLead() {
+  if (!hasTrackingConsent()) return;
   if (typeof window !== 'undefined' && typeof window.fbq === 'function') {
     try {
       window.fbq('track', 'Lead', {
@@ -121,6 +180,7 @@ export function trackWaitlistLead() {
  * @param {number} userScore
  */
 export function trackFocusGameCompleted(userScore) {
+  if (!hasTrackingConsent()) return;
   const safeScore = Number.isFinite(userScore) ? userScore : 0;
   if (typeof window !== 'undefined' && typeof window.fbq === 'function') {
     try {
